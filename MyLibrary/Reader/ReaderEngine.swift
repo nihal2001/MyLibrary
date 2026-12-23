@@ -22,6 +22,8 @@ enum ReaderEngine {
         targetFraction: null,
         // Likewise a requested anchor, re-found after each relayout.
         targetFragment: null,
+        // And a requested mark (handwriting or note).
+        targetMark: null,
         ready: false,
         // Swift owns horizontal drags while the curl is running, but Sentence
         // Focus takes the gestures back to step sentences instead of pages.
@@ -31,6 +33,7 @@ enum ReaderEngine {
           index: -1,
           count: 0,
           prepared: false,
+          held: false,    // the page was asked for, not the lit sentence
           groups: []
         }
       };
@@ -119,6 +122,7 @@ enum ReaderEngine {
         if (S.mode === "scrolling") {
           S.pageCount = 1;
           locateAnchors();
+          placeMarks();
           return;
         }
         S.stride = Math.max(1, window.innerWidth);
@@ -128,6 +132,16 @@ enum ReaderEngine {
         locateAnchors();
         document.body.style.transform = previous;
         S.pageCount = Math.max(1, Math.ceil((right - 1) / S.stride));
+        placeMarks();
+      }
+
+      function moveColumns(page) {
+        var transform = "translateX(" + (-page * S.stride) + "px)";
+        document.body.style.transform = transform;
+        if (marks.layer) {
+          marks.layer.style.transform = transform;
+          marks.pins.style.transform = transform;
+        }
       }
 
 
@@ -336,22 +350,53 @@ enum ReaderEngine {
         }
       }
 
-      S.focusSentence = function (index, silent) {
-        if (!S.focus.count) { return; }
-        index = Math.min(Math.max(0, Math.round(index)), S.focus.count - 1);
-
+      function lightSentence(index) {
         var previous = S.focus.groups[S.focus.index];
         if (previous) {
           for (var i = 0; i < previous.length; i++) { previous[i].classList.remove("ml-on"); }
         }
-
         S.focus.index = index;
         var spans = S.focus.groups[index];
+        for (var j = 0; spans && j < spans.length; j++) { spans[j].classList.add("ml-on"); }
+        return spans;
+      }
+
+      S.focusSentence = function (index, silent) {
+        if (!S.focus.count) { return; }
+        index = Math.min(Math.max(0, Math.round(index)), S.focus.count - 1);
+        S.focus.held = false;
+        var spans = lightSentence(index);
         if (!spans) { return; }
-        for (var j = 0; j < spans.length; j++) { spans[j].classList.add("ml-on"); }
         revealSpan(spans[0]);
         if (!silent) { report(); }
       };
+
+      // Lights a sentence for a page the reader asked for by name, without ever
+      // leaving it: the first to start there, else one passing through. A page
+      // of pictures keeps the sentence before it, so stepping on still works.
+      function focusHere() {
+        if (!S.focus.enabled || !S.focus.count) { return; }
+        var paged = S.mode === "paged", passing = -1, before = 0;
+        for (var i = 0; i < S.focus.count; i++) {
+          var spans = S.focus.groups[i];
+          if (!spans || !spans.length) { continue; }
+          var first = firstRect(spans[0]);
+          var start = paged ? first.left : first.top;
+          var end = paged ? window.innerWidth : window.innerHeight;
+          if (start >= end) { break; }
+          if (start >= -2) { passing = i; break; }
+          before = i;
+          for (var j = 0; j < spans.length; j++) {
+            var rects = spans[j].getClientRects();
+            for (var k = 0; k < rects.length; k++) {
+              if (rects[k].width > 0 && (paged ? rects[k].left >= -2 && rects[k].left < end
+                                               : rects[k].bottom > 0 && rects[k].top < end)) { passing = i; }
+            }
+          }
+        }
+        lightSentence(passing >= 0 ? passing : before);
+        S.focus.held = true;
+      }
 
       // Picks the sentence to light after a page jump: the first one that starts
       // on the page now showing.
@@ -450,7 +495,7 @@ enum ReaderEngine {
       /// this to render a neighbouring page, then restores `S.page`.
       S.showPage = function (page) {
         if (S.mode !== "paged") { return; }
-        document.body.style.transform = "translateX(" + (-page * S.stride) + "px)";
+        moveColumns(page);
       };
 
       function isSpread() {
@@ -461,7 +506,7 @@ enum ReaderEngine {
       S.goToPage = function (page, silent) {
         if (S.mode === "scrolling") { return; }
         S.page = Math.min(Math.max(0, Math.round(page)), S.pageCount - 1);
-        document.body.style.transform = "translateX(" + (-S.page * S.stride) + "px)";
+        moveColumns(S.page);
         if (!silent) { report(); }
       };
 
@@ -469,6 +514,7 @@ enum ReaderEngine {
         var f = Math.min(1, Math.max(0, fraction || 0));
         S.targetFraction = f;
         S.targetFragment = null;
+        S.targetMark = null;
         if (S.mode === "scrolling") {
           window.scrollTo(0, f * scrollExtent());
         } else {
@@ -484,6 +530,7 @@ enum ReaderEngine {
         if (!target) { return false; }
         S.targetFraction = null;
         S.targetFragment = fragment;
+        S.targetMark = null;
         if (S.mode === "scrolling") {
           window.scrollTo(0, target.getBoundingClientRect().top + window.scrollY);
         } else {
@@ -499,6 +546,7 @@ enum ReaderEngine {
       S.next = function () {
         S.targetFraction = null;
         S.targetFragment = null;
+        S.targetMark = null;
         if (S.focus.enabled && S.focus.count) { S.nextSentence(); return; }
         if (S.mode === "scrolling") {
           if (window.scrollY >= scrollExtent() - 1) { post({ type: "edge", direction: "next" }); return; }
@@ -519,6 +567,7 @@ enum ReaderEngine {
       S.previous = function () {
         S.targetFraction = null;
         S.targetFragment = null;
+        S.targetMark = null;
         if (S.focus.enabled && S.focus.count) { S.previousSentence(); return; }
         if (S.mode === "scrolling") {
           if (window.scrollY <= 1) { post({ type: "edge", direction: "previous" }); return; }
@@ -558,6 +607,378 @@ enum ReaderEngine {
         } catch (e) {
           return "";
         }
+      };
+
+      // --- Marks ---------------------------------------------------------------
+      // Handwriting and note pins. They sit in a layer beside the body, so they
+      // never take part in the text's layout, and move with the same transform,
+      // so page curl snapshots include them. Each one is tied to a character (or
+      // an image) and is placed again whenever the text is laid out.
+      var marks = { layer: null, pins: null, list: [], drawing: false, epoch: 0 };
+
+      function markLayer() {
+        if (marks.layer) { return marks.layer; }
+        // Ink blends into the page, so text stays readable under a highlighter;
+        // pins sit on top of it.
+        marks.layer = makeLayer("ml-ink", config.dark === true ? "screen" : "multiply");
+        marks.pins = makeLayer("ml-pins", "normal");
+        if (S.mode === "paged") { moveColumns(S.page); }
+        return marks.layer;
+      }
+
+      function makeLayer(id, blend) {
+        var layer = document.createElement("div");
+        layer.id = id;
+        layer.setAttribute("aria-hidden", "true");
+        styleMark(layer, { position: "absolute", left: "0", top: "0", margin: "0", padding: "0",
+                           border: "0", "pointer-events": "none", "z-index": "1", "mix-blend-mode": blend });
+        document.documentElement.appendChild(layer);
+        return layer;
+      }
+
+      // Books style bare elements freely, so everything here is !important.
+      function styleMark(element, values) {
+        for (var key in values) { element.style.setProperty(key, values[key], "important"); }
+      }
+
+      /// The chapter's text nodes with the offset each one starts at. Sentence
+      /// Focus splits nodes but never changes the text, so offsets stay valid.
+      function textIndex() {
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        var nodes = [], starts = [], total = 0, node;
+        while ((node = walker.nextNode())) {
+          var tag = node.parentNode.nodeName.toLowerCase();
+          if (tag === "script" || tag === "style" || tag === "noscript") { continue; }
+          nodes.push(node);
+          starts.push(total);
+          total += node.nodeValue.length;
+        }
+        return { nodes: nodes, starts: starts, total: total };
+      }
+
+      function pictures() { return document.body.querySelectorAll("img, svg"); }
+
+      function visibleRect(rects) {
+        for (var i = 0; i < rects.length; i++) {
+          if (rects[i].width > 0 && rects[i].height > 0) { return rects[i]; }
+        }
+        return null;
+      }
+
+      function characterRect(node, offset) {
+        var range = document.createRange();
+        range.setStart(node, offset);
+        range.setEnd(node, offset + 1);
+        return visibleRect(range.getClientRects());
+      }
+
+      function anchorRect(anchor, index) {
+        var at = parseInt(String(anchor).slice(2), 10);
+        if (isNaN(at) || at < 0) { return null; }
+        if (String(anchor).charAt(0) === "i") {
+          var picture = pictures()[at];
+          return picture ? visibleRect(picture.getClientRects()) : null;
+        }
+        // The last node starting at or before the offset.
+        var low = 0, high = index.nodes.length - 1;
+        while (low < high) {
+          var middle = (low + high + 1) >> 1;
+          if (index.starts[middle] <= at) { low = middle; } else { high = middle - 1; }
+        }
+        // Collapsed whitespace has no box; the next character stands in for it.
+        var offset = at - index.starts[low];
+        for (var n = low, tries = 0; n < index.nodes.length && tries < 200; n++, offset = 0) {
+          for (; offset < index.nodes[n].nodeValue.length && tries < 200; offset++, tries++) {
+            var rect = characterRect(index.nodes[n], offset);
+            if (rect) { return rect; }
+          }
+        }
+        return null;
+      }
+
+      function bodyFontSize() {
+        return parseFloat(window.getComputedStyle(document.body).fontSize) || 16;
+      }
+
+      function layoutKey() {
+        return window.innerWidth + "x" + window.innerHeight + "|" + (config.layout || "");
+      }
+
+      function columnWidth() { return isSpread() ? S.stride / 2 : window.innerWidth; }
+
+      function placeMarks() {
+        if (!marks.list.length) { return; }
+        var paged = S.mode === "paged";
+        var layer = markLayer();
+        var origin = layer.getBoundingClientRect();
+        var index = textIndex(), font = bodyFontSize(), key = layoutKey();
+        var column = columnWidth();
+
+        for (var i = 0; i < marks.list.length; i++) {
+          var mark = marks.list[i], item = mark.item;
+          var rect = anchorRect(item.anchor, index);
+          var scale = 1, x, y;
+          if (!rect) {
+            var page = Math.round(item.fraction * (S.pageCount - 1));
+            x = item.x + (paged ? page * S.stride : 0);
+            y = item.y + (paged ? 0 : item.fraction * scrollExtent());
+          } else {
+            var left = rect.left - origin.left, top = rect.top - origin.top;
+            var same = item.key === key;
+            var columnLeft = paged ? Math.floor((left + 0.5) / column) * column : 0;
+            // Ink on a picture grows with the picture, ink on text with the text.
+            var onPicture = String(item.anchor).charAt(0) === "i";
+            var grown = item.font > 0 ? (onPicture ? rect.width : font) / item.font : 1;
+            if (item.kind === "ink" && !same) { scale = Math.min(grown, column / item.width); }
+            var spread = onPicture && !same ? grown : scale;
+            y = top + item.dy * spread;
+            if (item.align === "left") { x = columnLeft + item.dx; }
+            else if (item.align === "right") { x = columnLeft + column - item.dx - item.width * scale; }
+            else { x = left + item.dx * spread; }
+            // In another layout the same offset can fall off the page.
+            if (!same) {
+              x = Math.max(columnLeft, Math.min(x, columnLeft + column - item.width * scale));
+              if (paged) { y = Math.max(0, Math.min(y, window.innerHeight - item.height * scale)); }
+              else { y = Math.max(0, y); }
+            }
+            page = paged ? Math.floor((left + 0.5) / S.stride) : 0;
+          }
+          mark.page = page;
+          mark.scale = scale;
+          styleMark(mark.element, { left: x + "px", top: y + "px",
+                                    width: item.width * scale + "px", height: item.height * scale + "px" });
+        }
+
+        if (!paged) {
+          // Clipped to the text's own height, so ink never lengthens the page.
+          var extent = { width: "100%", overflow: "hidden",
+                         height: document.body.getBoundingClientRect().height + "px" };
+          styleMark(marks.layer, extent);
+          styleMark(marks.pins, extent);
+        }
+      }
+
+      /// Replaces the chapter's marks; resolves once their images can be painted.
+      S.setMarks = function (items) {
+        markLayer();
+        marks.layer.textContent = "";
+        marks.pins.textContent = "";
+        var pending = [];
+        marks.list = items.map(function (item) {
+          var element = document.createElement("img");
+          element.setAttribute("alt", "");
+          styleMark(element, { position: "absolute", display: "block", margin: "0", padding: "0", border: "0",
+                               "max-width": "none", "max-height": "none", "min-width": "0", "min-height": "0",
+                               "float": "none", transform: "none", background: "none", "box-shadow": "none",
+                               "object-fit": "fill", opacity: "1", transition: "none",
+                               "pointer-events": item.kind === "note" ? "auto" : "none" });
+          if (item.src) {
+            element.src = item.src;
+            if (element.decode) { pending.push(element.decode().catch(function () {})); }
+          }
+          if (item.kind === "note") {
+            element.addEventListener("click", function (event) {
+              event.stopPropagation();
+              event.preventDefault();
+              post({ type: "mark", id: item.id });
+            }, false);
+          }
+          (item.kind === "note" ? marks.pins : marks.layer).appendChild(element);
+          return { item: item, element: element, page: 0, scale: 1 };
+        });
+        placeMarks();
+        showMarks();
+        return Promise.all(pending).then(function () { return true; });
+      };
+
+      // While drawing, the ink is on the native canvas instead.
+      function showMarks() {
+        for (var i = 0; i < marks.list.length; i++) {
+          var hidden = marks.drawing && marks.list[i].item.kind === "ink";
+          styleMark(marks.list[i].element, { visibility: hidden ? "hidden" : "visible" });
+        }
+      }
+
+      S.setDrawing = function (drawing) {
+        marks.drawing = drawing === true;
+        showMarks();
+      };
+
+      function frameKey() {
+        return [marks.epoch, S.page, Math.round(window.scrollY),
+                window.innerWidth, window.innerHeight].join("/");
+      }
+
+      /// The ink on the page now showing, in viewport coordinates, and a key that
+      /// changes whenever those coordinates stop being valid.
+      S.inkOnPage = function () {
+        if (S.mode === "paged") { moveColumns(S.page); }
+        noteLayout();
+        var places = [];
+        for (var i = 0; i < marks.list.length; i++) {
+          var mark = marks.list[i];
+          if (mark.item.kind !== "ink") { continue; }
+          var rect = mark.element.getBoundingClientRect();
+          var here = S.mode === "paged" ? mark.page === S.page
+                                        : rect.bottom > 0 && rect.top < window.innerHeight;
+          if (here) { places.push({ id: mark.item.id, x: rect.left, y: rect.top, scale: mark.scale }); }
+        }
+        return { key: frameKey(), places: places };
+      };
+
+      function distanceTo(rect, x, y) {
+        var dx = Math.max(rect.left - x, 0, x - rect.right);
+        var dy = Math.max(rect.top - y, 0, y - rect.bottom);
+        // Beside a line counts as closer than above or below it.
+        return dx * dx + dy * dy * 4;
+      }
+
+      /// The offset in `node` of the character nearest a point.
+      function nearestCharacter(node, line, x) {
+        var y = (line.top + line.bottom) / 2;
+        var inside = Math.max(line.left + 1, Math.min(x, line.right - 1));
+        var caret = document.caretRangeFromPoint ? document.caretRangeFromPoint(inside, y) : null;
+        if (caret && caret.startContainer === node && node.nodeValue.length) {
+          // Past the end of a line the caret belongs to the character that starts
+          // the next one, which can be on another page.
+          var guess = Math.min(caret.startOffset, node.nodeValue.length - 1);
+          for (var back = 0; back < 2 && guess - back >= 0; back++) {
+            var box = characterRect(node, guess - back);
+            if (box && box.top < y && box.bottom > y && box.left < line.right + 1 && box.right > line.left - 1) {
+              return guess - back;
+            }
+          }
+        }
+        var best = 0, bestDistance = Infinity;
+        for (var i = 0; i < node.nodeValue.length; i++) {
+          var rect = characterRect(node, i);
+          if (!rect) { continue; }
+          var distance = distanceTo(rect, inside, y);
+          if (distance < bestDistance) { best = i; bestDistance = distance; }
+        }
+        return best;
+      }
+
+      /// Ties each viewport rectangle to the text or picture nearest its center.
+      /// Returns null if the page moved since `key` was handed out.
+      S.anchorRects = function (rects, key) {
+        if (key && key !== frameKey()) { return null; }
+        if (S.mode === "paged") { moveColumns(S.page); }
+        var paged = S.mode === "paged";
+        var index = textIndex(), lines = [], i, j;
+
+        function onScreen(rect) {
+          return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
+                 rect.left < window.innerWidth && rect.top < window.innerHeight;
+        }
+        for (i = 0; i < index.nodes.length; i++) {
+          if (!index.nodes[i].nodeValue.trim()) { continue; }
+          var range = document.createRange();
+          range.selectNodeContents(index.nodes[i]);
+          var found = range.getClientRects();
+          for (j = 0; j < found.length; j++) {
+            if (onScreen(found[j])) { lines.push({ text: i, rect: found[j] }); }
+          }
+        }
+        var images = pictures();
+        for (i = 0; i < images.length; i++) {
+          var box = images[i].getBoundingClientRect();
+          if (onScreen(box)) { lines.push({ picture: i, rect: box }); }
+        }
+
+        // Pins and ink would otherwise be what caretRangeFromPoint finds.
+        markLayer();
+        styleMark(marks.layer, { display: "none" });
+        styleMark(marks.pins, { display: "none" });
+        var column = columnWidth();
+        var result = rects.map(function (rect) {
+          var cx = rect.x + rect.width / 2, cy = rect.y + rect.height / 2;
+          var place = { anchor: "", align: "left", dx: rect.x, dy: 0, font: bodyFontSize(), key: layoutKey(),
+                        x: rect.x, y: rect.y, fraction: S.fraction(), snippet: "" };
+          var nearest = null, nearestDistance = Infinity;
+          for (var n = 0; n < lines.length; n++) {
+            var distance = distanceTo(lines[n].rect, cx, cy);
+            if (distance < nearestDistance) { nearest = lines[n]; nearestDistance = distance; }
+          }
+          if (!nearest) { return place; }
+
+          var at;
+          if (nearest.picture !== undefined) {
+            place.anchor = "i:" + nearest.picture;
+            at = nearest.rect;
+            place.font = at.width;
+          } else {
+            var node = index.nodes[nearest.text];
+            var offset = nearestCharacter(node, nearest.rect, cx);
+            place.anchor = "t:" + (index.starts[nearest.text] + offset);
+            at = characterRect(node, offset) || nearest.rect;
+            var around = (node.nodeValue.length < 40 ? blockAncestor(node).textContent : node.nodeValue);
+            var clean = around.replace(/\s+/g, " ").trim();
+            place.snippet = clean.length > 140 ? clean.slice(0, 140) + "\u2026" : clean;
+          }
+          place.dy = rect.y - at.top;
+
+          // Ink on a word follows the word. Ink in a margin, or across the column,
+          // keeps its side of the page instead.
+          var line = nearest.rect, slack = line.height * 0.8;
+          var onText = cx > line.left - 8 && cx < line.right + 8 && cy > line.top - slack && cy < line.bottom + slack;
+          if (onText && (nearest.picture !== undefined || rect.width < column * 0.6)) {
+            place.align = "char";
+            place.dx = rect.x - at.left;
+          } else {
+            var columnLeft = paged ? Math.floor((at.left + 0.5) / column) * column : 0;
+            var left = rect.x - columnLeft, right = columnLeft + column - (rect.x + rect.width);
+            place.align = left <= right ? "left" : "right";
+            place.dx = Math.min(left, right);
+          }
+          return place;
+        });
+        marks.layer.style.removeProperty("display");
+        marks.pins.style.removeProperty("display");
+        return result;
+      };
+
+      /// Fingers moved the page, so nothing asked for earlier holds any more.
+      function releaseTarget() {
+        S.targetFraction = null;
+        S.targetFragment = null;
+        S.targetMark = null;
+      }
+
+      /// Where a scroll made over the drawing canvas came to rest.
+      S.scrolledTo = function (y) {
+        releaseTarget();
+        window.scrollTo(0, y);
+      };
+
+      S.goToMark = function (id, silent) {
+        for (var i = 0; i < marks.list.length; i++) {
+          if (marks.list[i].item.id !== id) { continue; }
+          S.targetFraction = null;
+          S.targetFragment = null;
+          S.targetMark = id;
+          if (S.mode === "scrolling") {
+            var top = marks.list[i].element.getBoundingClientRect().top + window.scrollY;
+            window.scrollTo(0, Math.max(0, top - window.innerHeight * 0.3));
+          } else {
+            S.goToPage(marks.list[i].page, true);
+          }
+          focusHere();
+          if (!silent) { report(); }
+          return true;
+        }
+        return false;
+      };
+
+      /// Turns a whole page even in Sentence Focus, which otherwise steps by
+      /// sentence; used by the markup bar.
+      S.turnPage = function (forward) {
+        var focused = S.focus.enabled;
+        S.focus.enabled = false;
+        if (forward) { S.next(); } else { S.previous(); }
+        S.focus.enabled = focused;
+        focusHere();
+        if (focused) { report(); }
       };
 
       // --- Input -------------------------------------------------------------
@@ -623,6 +1044,7 @@ enum ReaderEngine {
       }
 
       if (S.mode === "scrolling") {
+        document.addEventListener("touchmove", releaseTarget, { passive: true });
         var scrollTimer = null;
         window.addEventListener("scroll", function () {
           if (scrollTimer) { clearTimeout(scrollTimer); }
@@ -630,20 +1052,59 @@ enum ReaderEngine {
         }, { passive: true });
       }
 
+      // Most late relayouts, such as the load event's, move nothing. Only a real
+      // change may take the page away from ink being drawn on it.
+      var lastLayout = null;
+      function noteLayout() {
+        var origin = document.body.getBoundingClientRect();
+        var nodes = textIndex().nodes, step = Math.max(1, Math.floor(nodes.length / 60));
+        var key = [layoutKey(), S.pageCount, nodes.length].join(), parts = [S.stride];
+        function add(rect) {
+          parts.push(rect.left - origin.left, rect.top - origin.top, rect.width, rect.height);
+        }
+        for (var i = 0; i < nodes.length; i += step) {
+          var rect = nodes[i].nodeValue.trim() ? characterRect(nodes[i], nodes[i].nodeValue.search(/\S/)) : null;
+          if (rect) { add(rect); }
+        }
+        var images = pictures();
+        for (i = 0; i < images.length; i++) { add(images[i].getBoundingClientRect()); }
+        // Scrolling by part of a pixel changes the fractions; that isn't a move.
+        var same = lastLayout !== null && lastLayout.key === key && lastLayout.parts.length === parts.length &&
+                   parts.every(function (part, n) { return Math.abs(part - lastLayout.parts[n]) < 0.75; });
+        if (!same) {
+          marks.epoch++;
+          lastLayout = { key: key, parts: parts };
+        }
+      }
+
+      // Until ink has been asked for there is nothing to compare, or to protect.
+      function checkLayout() {
+        if (lastLayout === null) { marks.epoch++; } else { noteLayout(); }
+      }
+
       // Re-measure on rotation, split-view resize, and late-loading images.
       var resizeTimer = null;
       function relayout() {
-        // While focused, the lit sentence is the anchor worth keeping, not the
-        // page fraction.
         if (S.focus.enabled && S.focus.index >= 0) {
+          // While focused, the lit sentence is the anchor worth keeping, not the
+          // page fraction, unless the page itself was what was asked for.
+          var held = S.focus.held, at = S.fraction();
           measure();
-          S.focusSentence(S.focus.index, true);
+          checkLayout();
+          if (!held) {
+            S.focusSentence(S.focus.index, true);
+          } else if (!(S.targetMark && S.goToMark(S.targetMark, true))) {
+            if (S.mode === "paged") { S.goToPage(Math.round(at * (S.pageCount - 1)), true); }
+            focusHere();
+          }
           report();
           return;
         }
         var fraction = S.targetFraction !== null ? S.targetFraction : S.fraction();
         measure();
-        if (!(S.targetFragment && S.goToFragment(S.targetFragment, true))) {
+        checkLayout();
+        if (!(S.targetFragment && S.goToFragment(S.targetFragment, true)) &&
+            !(S.targetMark && S.goToMark(S.targetMark, true))) {
           S.goToFraction(fraction, true);
         }
         report();

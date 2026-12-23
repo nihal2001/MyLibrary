@@ -21,6 +21,9 @@ Optional — nothing in the Xcode build depends on them.
 - `engine.test.js` boots the real extracted engine in a DOM and checks wrapping,
   text integrity, stepping, edge messages at chapter boundaries, runtime
   toggling, and the handling of scripts, lists, and links.
+- `marks.test.js` covers handwriting and note anchors, with a stand-in for layout
+  that gives every character a box: ink stays on its word when lines rewrap or
+  Sentence Focus splits the text, and stays in its margin, page, and column.
 
 Note that jsdom does no layout, so `getClientRects()` returns zeros and the
 page-turn arithmetic in `revealSpan` is *not* covered here — that part needs a

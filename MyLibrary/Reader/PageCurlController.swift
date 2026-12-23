@@ -97,6 +97,8 @@ final class PageCurlController: NSObject, UIPageViewControllerDataSource, UIPage
     private var refreshTask: Task<Void, Never>?
     /// A tap that arrived while snapshots were still rendering.
     private var pendingTurn: Bool?
+    /// Off while the page is being drawn on, when every drag is a stroke.
+    private(set) var isSuspended = false
 
     func attach(to model: ReflowableReaderModel, canvas: ReaderCanvasView) {
         self.model = model
@@ -133,6 +135,32 @@ final class PageCurlController: NSObject, UIPageViewControllerDataSource, UIPage
         generation += 1
         isReady = false
         refreshTask?.cancel()
+    }
+
+    /// Stops curling and waits until the web view is back on the reader's own
+    /// page, which rendering the neighbouring pages moves it away from.
+    func suspend() async {
+        isSuspended = true
+        setDragsEnabled(false)
+        pendingTurn = nil
+        let rendering = refreshTask
+        invalidate()
+        await rendering?.value
+        if !isTurning { pager?.view.isHidden = true }
+    }
+
+    func resume() {
+        isSuspended = false
+        setDragsEnabled(true)
+        setNeedsRefresh()
+    }
+
+    private func setDragsEnabled(_ enabled: Bool) {
+        guard let pager else { return }
+        for recognizer in canvas?.gestureRecognizers ?? [] where recognizer is UIPanGestureRecognizer
+            && pager.gestureRecognizers.contains(recognizer) {
+            recognizer.isEnabled = enabled
+        }
     }
 
     /// Animates a turn for a tap on a side of the page. Returns `false` when the

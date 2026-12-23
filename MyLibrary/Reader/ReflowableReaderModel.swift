@@ -62,6 +62,8 @@ final class ReflowableReaderModel {
     /// The web view with the page-curl layer above it; this is what the view hosts.
     @ObservationIgnored let canvas: ReaderCanvasView
     @ObservationIgnored private let curl: PageCurlController
+    /// Handwriting and notes on the page.
+    @ObservationIgnored private(set) lazy var markup = ReflowableMarkup(model: self)
     /// Whether the engine is laying out two pages per screen.
     @ObservationIgnored private(set) var isSpread = false
     @ObservationIgnored private let bridge = Bridge()
@@ -69,6 +71,10 @@ final class ReflowableReaderModel {
     @ObservationIgnored private var book: Book?
     @ObservationIgnored private var pendingFraction: Double?
     @ObservationIgnored private var pendingFragment: String?
+    /// A mark to show once its chapter has loaded.
+    @ObservationIgnored private var pendingMark: String?
+    /// Another device moved the position while the page was being drawn on.
+    @ObservationIgnored private var hasDeferredPosition = false
     /// The saved position the reader was last sent back to. It lands on a
     /// slightly different fraction on each device and after each relayout, so
     /// nothing is saved until the reader moves off that page; otherwise merely
@@ -102,6 +108,7 @@ final class ReflowableReaderModel {
 
     func open(book: Book) {
         self.book = book
+        markup.attach(to: book)
         isLoading = true
         loadError = nil
 
@@ -129,6 +136,14 @@ final class ReflowableReaderModel {
     /// Another device read further in this book: move to the position it saved.
     func followSyncedPosition() {
         guard let book, let source, !source.documents.isEmpty else { return }
+        guard !curl.isSuspended else {
+            // Never move the page out from under a pen.
+            hasDeferredPosition = true
+            // Nor let a relayout of this same page pass for a move, which would
+            // replace the position waiting to be followed.
+            restoredPosition = (documentIndex, fraction)
+            return
+        }
         let index = min(max(0, book.spineIndex), source.documents.count - 1)
         restoredPosition = (index, book.spineFraction)
         if index == documentIndex, !isLoading {
@@ -151,6 +166,7 @@ final class ReflowableReaderModel {
         isLoading = true
         tocIndex = nil
         curl.invalidate()
+        markup.documentWillLoad()
         webView.alpha = 0
         refreshUserScripts()
         webView.loadFileURL(url, allowingReadAccessTo: source.rootURL)
@@ -171,6 +187,8 @@ final class ReflowableReaderModel {
                                       "mode": settings.layout.rawValue,
                                       "anchors": anchors,
                                       "focus": settings.sentenceFocus,
+                                      "layout": settings.layoutSignature,
+                                      "dark": settings.theme.isDark,
                                       "curl": settings.pageCurl && settings.layout == .paged]
         let json = (try? JSONSerialization.data(withJSONObject: payload))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -218,7 +236,7 @@ final class ReflowableReaderModel {
     var curlIsActive: Bool {
         // Sentence Focus owns the taps and drags while it is on, moving by
         // sentence rather than by page, so the curl stands down.
-        settings.pageCurl && !settings.sentenceFocus && settings.layout == .paged
+        settings.pageCurl && !settings.sentenceFocus && settings.layout == .paged && !curl.isSuspended
             && source != nil && !isLoading && loadError == nil
     }
 
@@ -255,6 +273,7 @@ final class ReflowableReaderModel {
         documentIndex = index
         pendingFraction = fraction
         pendingFragment = fragment
+        pendingMark = nil
         restoredPosition = nil
         loadCurrentDocument()
     }
@@ -266,6 +285,44 @@ final class ReflowableReaderModel {
 
     func go(to bookmark: Bookmark) {
         goToDocument(at: bookmark.spineIndex, fraction: bookmark.spineFraction)
+    }
+
+    // MARK: - Marks
+
+    func go(to mark: PageMark) {
+        let id = mark.id.uuidString
+        if mark.spineIndex == documentIndex, !isLoading {
+            showMark(id)
+        } else {
+            // Close to the right page already; its marks settle the rest.
+            goToDocument(at: mark.spineIndex, fraction: mark.spineFraction)
+            pendingMark = id
+        }
+    }
+
+    private func showMark(_ id: String) {
+        evaluate("window.__ml && window.__ml.goToMark(\(jsString(id)));")
+    }
+
+    /// The title a mark made on this page is listed under.
+    var markChapterTitle: String { chapterTitle.isEmpty ? "Chapter \(documentIndex + 1)" : chapterTitle }
+
+    func suspendCurl() async { await curl.suspend() }
+
+    func resumeCurl() {
+        curl.resume()
+        if hasDeferredPosition {
+            hasDeferredPosition = false
+            followSyncedPosition()
+        }
+    }
+
+    /// Snapshots taken before the marks were on the page are missing them.
+    func marksDidRender() { curl.setNeedsRefresh() }
+
+    /// Turns a page, whatever taps currently do.
+    func turnWholePage(forward: Bool) {
+        evaluate("window.__ml && window.__ml.turnPage(\(forward));")
     }
 
     /// Jumps to a fraction of the whole book, used by the scrubber.
@@ -299,7 +356,7 @@ final class ReflowableReaderModel {
 
     func makeBookmark() async -> Bookmark {
         let snippet = await currentSnippet()
-        return Bookmark(chapterTitle: chapterTitle.isEmpty ? "Chapter \(documentIndex + 1)" : chapterTitle,
+        return Bookmark(chapterTitle: markChapterTitle,
                         snippet: snippet,
                         spineIndex: documentIndex,
                         spineFraction: fraction)
@@ -348,6 +405,19 @@ final class ReflowableReaderModel {
             // position here would overwrite where the reader actually left off.
             if !jumped { persistPosition() }
             curl.setNeedsRefresh()
+            if type == "ready" {
+                let mark = pendingMark
+                pendingMark = nil
+                Task {
+                    await markup.documentDidLoad()
+                    if let mark { showMark(mark) }
+                }
+            } else {
+                markup.positionDidChange()
+            }
+
+        case "mark":
+            if let id = message["id"] as? String { markup.openNote(id: id) }
 
         case "edge":
             advanceDocument(by: (message["direction"] as? String) == "next" ? 1 : -1)
@@ -397,6 +467,15 @@ final class ReflowableReaderModel {
                 reveal()
             }
         }
+    }
+
+    /// iOS can end the page's process while the app is in the background, which
+    /// leaves the page blank.
+    fileprivate func didLoseContent() {
+        guard source != nil, loadError == nil else { return }
+        if pendingFraction == nil { pendingFraction = fraction }
+        if restoredPosition == nil { restoredPosition = (documentIndex, fraction) }
+        loadCurrentDocument()
     }
 
     fileprivate func didFail(_ error: Error) {
@@ -569,6 +648,10 @@ private final class Bridge: NSObject, WKNavigationDelegate, WKScriptMessageHandl
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         MainActor.assumeIsolated { model?.didFinishNavigation() }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        MainActor.assumeIsolated { model?.didLoseContent() }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

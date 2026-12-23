@@ -16,6 +16,8 @@ struct ReaderView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .statusBarHidden(false)
+        // Typing a note must not squeeze the page and reflow the book behind it.
+        .ignoresSafeArea(.keyboard)
         .onAppear { book.lastOpenedAt = .now }
     }
 }
@@ -33,6 +35,7 @@ struct ReflowableReaderView: View {
     @State private var showsBookmarks = false
     @State private var showsSettings = false
     @State private var showsPrint = false
+    @State private var showsMarks = false
     @State private var scrubValue: Double = 0
     @State private var isScrubbing = false
     /// Space kept clear for the top and bottom bars, so showing them never
@@ -49,6 +52,12 @@ struct ReflowableReaderView: View {
             WebViewContainer(view: model.canvas)
                 .padding(.top, chromeInsets.top)
                 .padding(.bottom, chromeInsets.bottom)
+
+            if model.markup.isPlacingNote {
+                NotePlacementLayer { point in Task { await model.markup.placeNote(at: point) } }
+                    .padding(.top, chromeInsets.top)
+                    .padding(.bottom, chromeInsets.bottom)
+            }
 
             if model.isLoading {
                 ProgressView()
@@ -71,11 +80,13 @@ struct ReflowableReaderView: View {
                          onBookmarks: { showsBookmarks = true },
                          onSettings: { showsSettings = true },
                          onPrint: { showsPrint = true },
+                         onMarks: { showsMarks = true },
                          onToggleBookmark: toggleBookmark)
         }
         .task { model.open(book: book) }
         .onChange(of: settings.styleSignature) { model.applySettingsIfNeeded() }
         .onChange(of: settings.sentenceFocus) { _, enabled in model.setSentenceFocus(enabled) }
+        .onChange(of: settings.drawsWithFinger) { model.markup.applyDrawingPolicy() }
         .onChange(of: model.overallProgress) { _, value in
             if !isScrubbing { scrubValue = value }
         }
@@ -100,6 +111,12 @@ struct ReflowableReaderView: View {
         }
         .sheet(isPresented: $showsPrint) {
             BookPrintView(book: book, source: model.source, currentIndex: model.documentIndex)
+        }
+        .sheet(isPresented: $showsMarks) {
+            MarkListView(book: book, onSelect: { model.go(to: $0) }, onChange: { model.markup.marksDidChange() })
+        }
+        .sheet(item: Bindable(model.markup).editingNote, onDismiss: { model.markup.noteEditorClosed() }) { note in
+            NoteEditorView(note: note)
         }
         .persistentSystemOverlays(model.showsChrome ? .visible : .hidden)
         .preferredColorScheme(settings.theme.isDark ? .dark : .light)
@@ -157,13 +174,19 @@ private struct ReaderChrome: View {
     let onBookmarks: () -> Void
     let onSettings: () -> Void
     let onPrint: () -> Void
+    let onMarks: () -> Void
     let onToggleBookmark: () -> Void
 
     private var isBookmarked: Bool { model.matchingBookmark(in: book) != nil }
+    private var markup: ReflowableMarkup { model.markup }
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.showsChrome {
+            if markup.isPlacingNote {
+                NotePlacementBar { markup.cancelPlacingNote() }
+            } else if markup.isDrawing {
+                markupBar
+            } else if model.showsChrome {
                 topBar
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
                         if height > 0 { chromeInsets.top = height }
@@ -171,17 +194,27 @@ private struct ReaderChrome: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
             Spacer(minLength: 0)
-            if model.showsChrome {
+            if model.showsChrome && !markup.isPlacingNote && !markup.isDrawing {
                 bottomBar
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
                         if height > 0 { chromeInsets.bottom = height }
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else {
+            } else if !markup.isDrawing {
                 footer
             }
         }
         .animation(.easeInOut(duration: 0.2), value: model.showsChrome)
+    }
+
+    private var markupBar: some View {
+        MarkupBar(canUndo: markup.canUndo,
+                  canRedo: markup.canRedo,
+                  onUndo: { markup.undoStroke() },
+                  onRedo: { markup.redoStroke() },
+                  onTurn: { markup.turnPage(forward: $0) },
+                  onAddNote: { Task { await markup.beginPlacingNote() } },
+                  onDone: { Task { await markup.endDrawing() } })
     }
 
     private var topBar: some View {
@@ -198,12 +231,21 @@ private struct ReaderChrome: View {
             }
             .frame(maxWidth: .infinity)
 
+            Button { Task { await markup.beginDrawing() } } label: {
+                Label("Write on Page", systemImage: "pencil.tip.crop.circle").labelStyle(.iconOnly)
+            }
+            .disabled(model.isLoading)
             Button(action: onToggleBookmark) {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
             }
             Menu {
                 Button { onContents() } label: { Label("Contents", systemImage: "list.bullet") }
                 Button { onBookmarks() } label: { Label("Bookmarks", systemImage: "bookmark") }
+                Button { onMarks() } label: { Label("Notes", systemImage: "note.text") }
+                Button { Task { await markup.beginPlacingNote() } } label: {
+                    Label("Add Note", systemImage: "note.text.badge.plus")
+                }
+                .disabled(model.isLoading)
                 Toggle(isOn: Bindable(settings).sentenceFocus) {
                     Label("Sentence Focus", systemImage: "text.line.first.and.arrowtriangle.forward")
                 }

@@ -2,7 +2,7 @@
 
 A universal iOS/iPadOS ebook reader in the spirit of Apple Books: a library of
 your own files, a paginated reader that remembers where you stopped, and
-bookmarks you can jump back to.
+bookmarks you can jump back to, with handwriting and notes on the page.
 
 Built with SwiftUI and SwiftData, using **only system frameworks** — no third
 party packages, no bundled fonts, no bundled images.
@@ -49,6 +49,15 @@ party packages, no bundled fonts, no bundled images.
   tap one to jump straight back
 - Positions sync between your devices over iCloud (see below)
 
+**Handwriting and notes**
+- Write, draw, and highlight on the page with Apple Pencil or a finger, using the
+  system tool palette: pens, highlighter, eraser, lasso, ruler, and undo
+- Typed notes pinned anywhere on a page; tap a pin to read or edit it
+- Works in every format, and everything is saved after each stroke
+- A Notes list with every note and page of handwriting; tap one to go there
+- Ink in EPUB and text books stays with its words when the text size, margins,
+  layout, or orientation change (see below)
+
 **Printing**
 - Print any book from the reader's **⋯** menu or the book's menu in the library
 - PDFs go straight to the system print panel, as they are already paginated
@@ -80,6 +89,35 @@ reference made absolute against the chapter it came from. A print stylesheet
 goes on top, and WebKit's print formatter paginates the result into a PDF at the
 chosen paper size, with a `UIPrintPageRenderer` drawing the running title and
 page numbers. The preview is that same PDF, so what you see is what prints.
+
+## Handwriting and notes
+
+Tap the pencil in the reader's top bar to write on the page, and **Done** to go
+back to reading. While writing, the arrows in the bar turn pages. On iPad the
+hand button switches finger drawing off, so only the Pencil writes and fingers
+are free to swipe or scroll; with it on, use two fingers for that. **Add Note**,
+there or in the **⋯** menu, places a typed note where you tap next.
+
+How it works:
+
+- Drawing is PencilKit. In a PDF each page has an overlay that PDFKit scales with
+  it, so ink is stored in page coordinates.
+- EPUB and text pages have no fixed layout, so ink is saved in groups of nearby
+  strokes, and each group is tied to the character nearest its center (or to a
+  picture). Ink on a word follows that word; ink in a margin keeps to its margin
+  beside the same line. It scales with the text. After each stroke only the groups
+  that changed are saved again; the rest of the page's ink is left alone.
+- Characters are counted through the chapter's text, which Sentence Focus rewraps
+  but never changes, so anchors hold with it on or off.
+- While reading, ink is drawn inside the web page in a layer of its own, so page
+  turns, scrolling, and page curl snapshots include it without extra work.
+
+A group of strokes moves as one piece. A highlight across several words keeps its
+shape after the text reflows, so it can end up covering different words at its
+far end; going back to the original layout puts it back exactly.
+
+Ink and notes stay on the device they were made on, aren't written into the book
+file, and aren't printed. Deleting a book deletes them.
 
 ## Position sync
 
@@ -188,6 +226,7 @@ Because files are added through a synchronized group, new Swift files under
 MyLibrary/
   MyLibraryApp.swift        App entry point and SwiftData container
   Models/Book.swift         Book and Bookmark records
+  Models/PageMark.swift     Handwriting and note records
   Storage/
     BookStorage.swift       On-disk locations for originals and unpacked copies
     ImportService.swift     Copy in, read metadata, build cover thumbnails
@@ -207,6 +246,12 @@ MyLibrary/
     ReaderView.swift        Reader shell and chrome
     PDFReaderView.swift     PDFKit reader and outline
     ReaderSheets.swift      Contents, bookmarks, and settings sheets
+  Markup/
+    InkCanvas.swift         PencilKit canvas, tool palette, stroke grouping
+    ReflowableMarkup.swift  Ink and notes for EPUB and text, anchored to the text
+    PDFMarkup.swift         Ink and notes for PDFs, in page coordinates
+    MarkupViews.swift       Drawing bar, note editor, and notes list
+    MarkStore.swift         Saving and deleting
   Printing/
     PrintOptions.swift      Paper sizes and the print layout options
     BookPrinter.swift       Lays EPUB and text out as a PDF; hands files to the print panel
@@ -240,6 +285,6 @@ generated EPUB 2/3 fixtures and a real 24 MB EPUB.
 ## Not included
 
 Scoped deliberately to the basics that were asked for. Natural next steps:
-highlights and notes, full-text search inside a book, collections, iCloud sync
-of the book files and bookmarks themselves, DRM-free audiobook support, per-book typography
+text-selection highlights, full-text search inside a book, collections, iCloud sync
+of the book files, bookmarks, and notes themselves, DRM-free audiobook support, per-book typography
 overrides, and a paragraph option alongside Sentence Focus.
