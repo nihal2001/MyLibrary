@@ -36,6 +36,7 @@ struct ReflowableReaderView: View {
     @State private var showsSettings = false
     @State private var showsPrint = false
     @State private var showsMarks = false
+    @State private var showsGoals = false
     @State private var scrubValue: Double = 0
     @State private var isScrubbing = false
     /// Space kept clear for the top and bottom bars, so showing them never
@@ -81,6 +82,7 @@ struct ReflowableReaderView: View {
                          onSettings: { showsSettings = true },
                          onPrint: { showsPrint = true },
                          onMarks: { showsMarks = true },
+                         onGoals: { showsGoals = true },
                          onToggleBookmark: toggleBookmark)
         }
         .task { model.open(book: book) }
@@ -114,6 +116,11 @@ struct ReflowableReaderView: View {
         }
         .sheet(isPresented: $showsMarks) {
             MarkListView(book: book, onSelect: { model.go(to: $0) }, onChange: { model.markup.marksDidChange() })
+        }
+        .sheet(isPresented: $showsGoals, onDismiss: { model.goalsDidChange() }) {
+            GoalListView(book: book, currentChapterID: model.currentChapterID) { place in
+                if case .chapter(let id) = place { model.go(toChapter: id) }
+            }
         }
         .sheet(item: Bindable(model.markup).editingNote, onDismiss: { model.markup.noteEditorClosed() }) { note in
             NoteEditorView(note: note)
@@ -175,6 +182,7 @@ private struct ReaderChrome: View {
     let onSettings: () -> Void
     let onPrint: () -> Void
     let onMarks: () -> Void
+    let onGoals: () -> Void
     let onToggleBookmark: () -> Void
 
     private var isBookmarked: Bool { model.matchingBookmark(in: book) != nil }
@@ -242,6 +250,7 @@ private struct ReaderChrome: View {
                 Button { onContents() } label: { Label("Contents", systemImage: "list.bullet") }
                 Button { onBookmarks() } label: { Label("Bookmarks", systemImage: "bookmark") }
                 Button { onMarks() } label: { Label("Notes", systemImage: "note.text") }
+                Button { onGoals() } label: { Label("Goals", systemImage: "checklist") }
                 Button { Task { await markup.beginPlacingNote() } } label: {
                     Label("Add Note", systemImage: "note.text.badge.plus")
                 }

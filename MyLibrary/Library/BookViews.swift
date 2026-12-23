@@ -57,6 +57,7 @@ struct BookCoverView: View {
 struct BookGrid: View {
     let books: [Book]
     let onOpen: (Book) -> Void
+    let onGoals: (Book) -> Void
     let onPrint: (Book) -> Void
     let onDelete: (Book) -> Void
 
@@ -85,7 +86,7 @@ struct BookGrid: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .contextMenu { BookMenu(book: book, onPrint: onPrint, onDelete: onDelete) }
+                    .contextMenu { BookMenu(book: book, onGoals: onGoals, onPrint: onPrint, onDelete: onDelete) }
                 }
             }
             .padding(20)
@@ -96,6 +97,7 @@ struct BookGrid: View {
 struct BookList: View {
     let books: [Book]
     let onOpen: (Book) -> Void
+    let onGoals: (Book) -> Void
     let onPrint: (Book) -> Void
     let onDelete: (Book) -> Void
 
@@ -123,7 +125,7 @@ struct BookList: View {
                         Label("Delete", systemImage: "trash")
                     }
                 }
-                .contextMenu { BookMenu(book: book, onPrint: onPrint, onDelete: onDelete) }
+                .contextMenu { BookMenu(book: book, onGoals: onGoals, onPrint: onPrint, onDelete: onDelete) }
             }
         }
         .listStyle(.plain)
@@ -134,6 +136,25 @@ private struct ProgressBadge: View {
     @Bindable var book: Book
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            progress
+            let goals = book.goals
+            if !goals.isEmpty {
+                let done = goals.count(where: \.isComplete)
+                HStack(spacing: 4) {
+                    Image(systemName: "checklist")
+                    Text("\(done) of \(goals.count) goals")
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(done) of \(goals.count) goals done")
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+
+    private var progress: some View {
         HStack(spacing: 5) {
             if book.isFinished {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -145,13 +166,12 @@ private struct ProgressBadge: View {
                 Image(systemName: "bookmark.fill").foregroundStyle(.orange)
             }
         }
-        .font(.caption2)
-        .foregroundStyle(.secondary)
     }
 }
 
 private struct BookMenu: View {
     @Bindable var book: Book
+    let onGoals: (Book) -> Void
     let onPrint: (Book) -> Void
     let onDelete: (Book) -> Void
 
@@ -175,6 +195,8 @@ private struct BookMenu: View {
         } label: {
             Label("Reset Progress", systemImage: "arrow.counterclockwise")
         }
+
+        Button { onGoals(book) } label: { Label("Goals", systemImage: "checklist") }
 
         ShareLink(item: book.fileURL) { Label("Share File", systemImage: "square.and.arrow.up") }
 

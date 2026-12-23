@@ -50,6 +50,7 @@ struct LibraryView: View {
     @State private var importError: String?
     @State private var openedBook: Book?
     @State private var printingBook: Book?
+    @State private var goalsBook: Book?
     @State private var showsAbout = false
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
 
@@ -84,6 +85,7 @@ struct LibraryView: View {
         .sheet(item: $printingBook) { book in
             BookPrintView(book: book, currentIndex: book.spineIndex)
         }
+        .sheet(item: $goalsBook) { GoalListView(book: $0) }
         .alert("Import Failed",
                isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } }),
                presenting: importError) { _ in
@@ -111,9 +113,9 @@ struct LibraryView: View {
             } else if visible.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             } else if showsGrid {
-                BookGrid(books: visible, onOpen: { openedBook = $0 }, onPrint: printBook, onDelete: delete)
+                BookGrid(books: visible, onOpen: { openedBook = $0 }, onGoals: { goalsBook = $0 }, onPrint: printBook, onDelete: delete)
             } else {
-                BookList(books: visible, onOpen: { openedBook = $0 }, onPrint: printBook, onDelete: delete)
+                BookList(books: visible, onOpen: { openedBook = $0 }, onGoals: { goalsBook = $0 }, onPrint: printBook, onDelete: delete)
             }
         }
         .navigationTitle((shelf ?? .all).title)

@@ -49,6 +49,14 @@ party packages, no bundled fonts, no bundled images.
   tap one to jump straight back
 - Positions sync between your devices over iCloud (see below)
 
+**Goals**
+- A checklist of goals for each book: chapters to read, pages to read, chapters
+  to study, or problems to do
+- Problem sets are entered the way they're assigned (`1–20 odd, 25, 31a`) and
+  checked off one at a time
+- Reading goals check themselves off as you read (see below)
+- Optional due dates, and goals that sync between your devices
+
 **Handwriting and notes**
 - Write, draw, and highlight on the page with Apple Pencil or a finger, using the
   system tool palette: pens, highlighter, eraser, lasso, ruler, and undo
@@ -119,6 +127,26 @@ far end; going back to the original layout puts it back exactly.
 Ink and notes stay on the device they were made on, aren't written into the book
 file, and aren't printed. Deleting a book deletes them.
 
+## Goals
+
+Open **Goals** from the reader's **⋯** menu, or by holding a book in the library.
+
+| Goal | Made of | Checked off |
+| --- | --- | --- |
+| Read | A chapter, or a run of them | As you reach the end of each, or by hand |
+| Pages | A page range | In PDFs as you read each page, or by hand |
+| Study | A chapter, or a run of them | By hand: reading isn't knowing |
+| Problems | A list, optionally for a chapter | By hand, one problem at a time |
+
+Chapters come from the book's contents. When there are none, type them in and
+check them off yourself. Page goals in PDFs use the page numbers the reader
+shows. EPUB and text pages change with the text size, so page goals there are for
+following a printed copy, and are checked off by hand.
+
+Only reading counts. A chapter is finished by turning past its end, not by
+jumping over it from the contents or the scrubber, and a PDF page has to stay on
+screen for a moment.
+
 ## Position sync
 
 Reading position, progress, and finished state sync through iCloud key-value
@@ -131,6 +159,11 @@ It needs the iCloud capability, which is already declared in
 `Config/MyLibrary.entitlements`: sign the app with your team and use the same
 bundle identifier on every device. Without an iCloud account the app works as
 before and positions stay local.
+
+Goals travel the same way, with one difference: they are merged rather than
+replaced. Each check mark carries its own time, so problems done on two offline
+devices are all still done once both reconnect. Deleted goals are remembered for
+180 days so that they don't come back from a device that was away.
 
 ## Sentence Focus
 
@@ -220,6 +253,8 @@ scratch (`xcodegen generate`).
 Because files are added through a synchronized group, new Swift files under
 `MyLibrary/` are picked up automatically — there is no pbxproj to edit.
 
+Tests for the goal logic run on the Mac, without Xcode: `Tests/Goals/run.sh`.
+
 ## Layout
 
 ```
@@ -252,6 +287,12 @@ MyLibrary/
     PDFMarkup.swift         Ink and notes for PDFs, in page coordinates
     MarkupViews.swift       Drawing bar, note editor, and notes list
     MarkStore.swift         Saving and deleting
+  Goals/
+    ReadingGoal.swift       A goal, its check marks, merging, and problem lists
+    ChapterOutline.swift    Contents as goals see them; noticing finished chapters
+    GoalStore.swift         Saving, automatic check marks, and iCloud sync
+    GoalViews.swift         The checklist
+    GoalEditorView.swift    Creating and editing a goal
   Printing/
     PrintOptions.swift      Paper sizes and the print layout options
     BookPrinter.swift       Lays EPUB and text out as a PDF; hands files to the print panel

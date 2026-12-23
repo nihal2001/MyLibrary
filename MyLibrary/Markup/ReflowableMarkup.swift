@@ -185,6 +185,8 @@ final class ReflowableMarkup {
             generation += 1
             // The page is about to leave the canvas behind.
             canvas.acceptsInk = false
+            // The scroll itself doesn't say that it was the reader's doing.
+            model?.webView.evaluateJavaScript("window.__ml && window.__ml.willScroll(); true")
             Task {
                 await flush()
                 guard isDrawing, isScrolling, current == scrolls else { return }

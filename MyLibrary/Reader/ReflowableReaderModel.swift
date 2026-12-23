@@ -81,6 +81,16 @@ final class ReflowableReaderModel {
     /// opening a book would sync a new position.
     @ObservationIgnored private var restoredPosition: (index: Int, fraction: Double)?
     @ObservationIgnored private var appliedStyleSignature = ""
+    /// The contents as reading goals refer to them.
+    @ObservationIgnored private(set) var chapters = ChapterOutline([ChapterOutline.Entry]())
+    @ObservationIgnored private var chapterTracker: ChapterTracker?
+    /// How the reader came to the document being loaded; nil once it has settled.
+    private enum Arrival { case jumped, turned, reloaded }
+    @ObservationIgnored private var arrival: Arrival? = .jumped
+    /// The position `chapterTracker` last saw; the page reports it repeatedly.
+    @ObservationIgnored private var trackedPosition: (index: Int, fraction: Double)?
+    /// The chapters that reading up to that position finished.
+    @ObservationIgnored private var finishedHere: [String] = []
 
     init() {
         let configuration = WKWebViewConfiguration()
@@ -126,6 +136,10 @@ final class ReflowableReaderModel {
 
     private func begin(with source: ReadingSource, at index: Int, fraction: Double) {
         self.source = source
+        chapters = ChapterOutline(source.toc)
+        chapterTracker = ChapterTracker(outline: chapters)
+        trackedPosition = nil
+        arrival = .jumped
         documentIndex = min(max(0, index), max(0, source.documents.count - 1))
         pendingFraction = fraction
         restoredPosition = (documentIndex, fraction)
@@ -152,6 +166,7 @@ final class ReflowableReaderModel {
             documentIndex = index
             pendingFraction = book.spineFraction
             pendingFragment = nil
+            arrival = .jumped
             loadCurrentDocument()
         }
     }
@@ -186,6 +201,7 @@ final class ReflowableReaderModel {
         let payload: [String: Any] = ["css": readerCSS(),
                                       "mode": settings.layout.rawValue,
                                       "anchors": anchors,
+                                      "doc": documentIndex,
                                       "focus": settings.sentenceFocus,
                                       "layout": settings.layoutSignature,
                                       "dark": settings.theme.isDark,
@@ -206,6 +222,7 @@ final class ReflowableReaderModel {
         applyChrome()
         guard appliedStyleSignature != settings.styleSignature else { return }
         pendingFraction = fraction
+        if arrival == nil { arrival = .reloaded }
         if restoredPosition == nil { restoredPosition = (documentIndex, fraction) }
         loadCurrentDocument()
     }
@@ -275,6 +292,7 @@ final class ReflowableReaderModel {
         pendingFragment = fragment
         pendingMark = nil
         restoredPosition = nil
+        arrival = .jumped
         loadCurrentDocument()
     }
 
@@ -342,9 +360,16 @@ final class ReflowableReaderModel {
     private func advanceDocument(by offset: Int) {
         guard let source else { return }
         let target = documentIndex + offset
-        guard source.documents.indices.contains(target) else { return }
+        guard source.documents.indices.contains(target) else {
+            // In Sentence Focus the last page may never have been reached as such.
+            if offset > 0, arrival == nil { finishChapters(upTo: chapters.entries.count, starting: nil) }
+            return
+        }
+        // Left before it settled, a jump still counts as one.
+        if arrival == .jumped { chapterTracker?.land(on: chapterCursor, starting: nil) }
         // Entering a document backwards should land on its last page.
         goToDocument(at: target, fraction: offset < 0 ? 1 : 0)
+        arrival = .turned
     }
 
     // MARK: - Bookmarks
@@ -376,6 +401,8 @@ final class ReflowableReaderModel {
 
         switch type {
         case "ready", "position":
+            // The page being left can still report after the next one is asked for.
+            if let reported = number(message["doc"]), Int(reported) != documentIndex { return }
             // JavaScript numbers arrive as NSNumber, whatever their JS type.
             page = Int(number(message["page"]) ?? 0)
             pageCount = max(1, Int(number(message["pageCount"]) ?? 1))
@@ -389,21 +416,20 @@ final class ReflowableReaderModel {
 
             var jumped = false
             if type == "ready" {
-                if let fragment = pendingFragment {
-                    pendingFragment = nil
-                    evaluate("window.__ml && window.__ml.goToFragment(\(jsString(fragment)));")
-                    jumped = true
-                } else if let target = pendingFraction {
-                    pendingFraction = nil
-                    evaluate("window.__ml && window.__ml.goToFraction(\(target));")
-                    jumped = true
-                }
+                jumped = pendingFragment != nil || pendingFraction != nil
+                let fragment = pendingFragment.map(jsString) ?? "null"
+                evaluate("window.__ml && window.__ml.arrive(\(pendingFraction ?? 0), \(fragment));")
+                pendingFragment = nil
+                pendingFraction = nil
                 isLoading = false
                 reveal()
             }
             // A pending jump reports again once it lands; saving the pre-jump
             // position here would overwrite where the reader actually left off.
-            if !jumped { persistPosition() }
+            if !jumped {
+                persistPosition()
+                trackChapters(message)
+            }
             curl.setNeedsRefresh()
             if type == "ready" {
                 let mark = pendingMark
@@ -474,11 +500,14 @@ final class ReflowableReaderModel {
     fileprivate func didLoseContent() {
         guard source != nil, loadError == nil else { return }
         if pendingFraction == nil { pendingFraction = fraction }
+        if arrival == nil { arrival = .reloaded }
         if restoredPosition == nil { restoredPosition = (documentIndex, fraction) }
         loadCurrentDocument()
     }
 
     fileprivate func didFail(_ error: Error) {
+        // Jumping elsewhere while a chapter loads cancels it; the new one is on its way.
+        if (error as? URLError)?.code == .cancelled { return }
         isLoading = false
         loadError = error.localizedDescription
         reveal()
@@ -502,6 +531,61 @@ final class ReflowableReaderModel {
         book.lastOpenedAt = .now
         if overallProgress >= 0.985 { book.isFinished = true }
         PositionSync.shared.recordLocalChange(book)
+    }
+
+    /// Ticks reading goals for chapters the reader has got to the end of.
+    private func trackChapters(_ message: [String: Any]) {
+        guard let source, chapterTracker != nil else { return }
+        func flag(_ name: String) -> Bool { (message[name] as? NSNumber)?.boolValue ?? false }
+        // While pictures load, the end of a chapter can seem to be on its first page.
+        guard flag("settled") else { return }
+
+        let cursor = chapterCursor
+        let anchored = number(message["tocStart"]).map { Int($0) } ?? -1
+        let starts = [flag("atStart") ? chapters.firstEntry(startingDocument: documentIndex) : nil,
+                      anchored >= 0 ? anchored : nil].compactMap { $0 }.min()
+        let hasMoved = trackedPosition.map { $0.index != documentIndex || abs($0.fraction - fraction) > 0.0005 } ?? true
+        trackedPosition = (documentIndex, fraction)
+
+        let arrival = self.arrival
+        self.arrival = nil
+        // The same page laid out again, whatever its fraction is now.
+        if arrival == .reloaded || (arrival == nil && flag("relayout")) { return }
+        if hasMoved { finishedHere = [] }
+        guard arrival == .turned || (arrival == nil && flag("read")) else {
+            if hasMoved || arrival == .jumped { chapterTracker?.land(on: cursor, starting: starts) }
+            return
+        }
+        var end = cursor
+        if flag("atEnd") {
+            end = documentIndex == source.documents.count - 1
+                ? chapters.entries.count
+                : max(cursor, chapters.cursor(atStartOfDocument: documentIndex + 1))
+        }
+        finishChapters(upTo: end, starting: starts)
+    }
+
+    private func finishChapters(upTo end: Int, starting starts: Int?) {
+        guard let book, let finished = chapterTracker?.advance(from: chapterCursor, starting: starts, to: end) else { return }
+        finishedHere += finished
+        GoalStore.didRead(chapters: finished, in: book)
+    }
+
+    /// Goals may have been added for the chapter just finished, on its last page.
+    func goalsDidChange() {
+        if let book { GoalStore.didRead(chapters: finishedHere, in: book, again: true) }
+    }
+
+    private var chapterCursor: Int { tocIndex ?? chapters.cursor(atStartOfDocument: documentIndex) }
+
+    /// The contents entry the reader is in, as reading goals refer to it.
+    var currentChapterID: String? {
+        let cursor = chapterCursor
+        return chapters.entries.indices.contains(cursor) ? chapters.entries[cursor].id : nil
+    }
+
+    func go(toChapter id: String) {
+        if let index = chapters.index(of: id), let toc = source?.toc, toc.indices.contains(index) { go(to: toc[index]) }
     }
 
     private func number(_ value: Any?) -> Double? {
