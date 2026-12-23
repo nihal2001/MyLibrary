@@ -116,6 +116,7 @@ final class ReaderSettings {
         static let twoPagesInLandscape = "reader.twoPagesInLandscape"
         static let pdfSwipeToTurn = "reader.pdfSwipeToTurn"
         static let pageCurl = "reader.pageCurl"
+        static let drawsWithFinger = "reader.drawsWithFinger"
     }
 
     var theme: ReaderTheme { didSet { store(theme.rawValue, Key.theme) } }
@@ -135,6 +136,8 @@ final class ReaderSettings {
     var pdfSwipeToTurn: Bool { didSet { store(pdfSwipeToTurn, Key.pdfSwipeToTurn) } }
     /// Paged EPUB and text: turn pages with a curl that follows the finger.
     var pageCurl: Bool { didSet { store(pageCurl, Key.pageCurl) } }
+    /// Markup: fingers draw as well as Apple Pencil. When off, they turn pages.
+    var drawsWithFinger: Bool { didSet { store(drawsWithFinger, Key.drawsWithFinger) } }
     var keepScreenOn: Bool {
         didSet {
             store(keepScreenOn, Key.keepScreenOn)
@@ -156,6 +159,7 @@ final class ReaderSettings {
         twoPagesInLandscape = defaults.object(forKey: Key.twoPagesInLandscape) as? Bool ?? true
         pdfSwipeToTurn = defaults.object(forKey: Key.pdfSwipeToTurn) as? Bool ?? false
         pageCurl = defaults.object(forKey: Key.pageCurl) as? Bool ?? true
+        drawsWithFinger = defaults.object(forKey: Key.drawsWithFinger) as? Bool ?? true
         keepScreenOn = defaults.object(forKey: Key.keepScreenOn) as? Bool ?? false
     }
 
@@ -164,7 +168,10 @@ final class ReaderSettings {
     }
 
     /// Bumped whenever a change requires the web view to re-render.
-    var styleSignature: String {
-        "\(theme.rawValue)|\(font.rawValue)|\(Int(fontScale))|\(lineHeight)|\(Int(margin))|\(layout.rawValue)|\(justified)|\(twoPagesInLandscape)|\(pageCurl)"
+    var styleSignature: String { "\(theme.rawValue)|\(layoutSignature)" }
+
+    /// The part of the style that decides where text falls on the page.
+    var layoutSignature: String {
+        "\(font.rawValue)|\(Int(fontScale))|\(lineHeight)|\(Int(margin))|\(layout.rawValue)|\(justified)|\(twoPagesInLandscape)|\(pageCurl)"
     }
 }

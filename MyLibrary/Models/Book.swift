@@ -57,6 +57,10 @@ final class Book {
     @Relationship(deleteRule: .cascade, inverse: \Bookmark.book)
     var bookmarks: [Bookmark] = []
 
+    /// Handwriting and typed notes on this book's pages.
+    @Relationship(deleteRule: .cascade, inverse: \PageMark.book)
+    var marks: [PageMark] = []
+
     init(id: UUID = UUID(),
          title: String,
          author: String? = nil,

@@ -13,6 +13,7 @@ struct PDFReaderView: View {
     @State private var showsChrome = true
     @State private var showsBookmarks = false
     @State private var showsOutline = false
+    @State private var showsMarks = false
     @State private var scrubValue: Double = 0
     @State private var isScrubbing = false
 
@@ -27,6 +28,11 @@ struct PDFReaderView: View {
             PDFViewContainer(controller: controller)
                 .ignoresSafeArea(edges: .bottom)
 
+            if controller.markup.isPlacingNote {
+                NotePlacementLayer { controller.markup.placeNote(at: $0) }
+                    .ignoresSafeArea(edges: .bottom)
+            }
+
             if !controller.isLoaded {
                 if let message = controller.loadError {
                     ReaderErrorView(message: message) { dismiss() }
@@ -36,9 +42,15 @@ struct PDFReaderView: View {
             }
 
             VStack(spacing: 0) {
-                if showsChrome { topBar.transition(.move(edge: .top).combined(with: .opacity)) }
+                if controller.markup.isPlacingNote {
+                    NotePlacementBar { controller.markup.cancelPlacingNote() }
+                } else if controller.markup.isDrawing {
+                    markupBar
+                } else if showsChrome {
+                    topBar.transition(.move(edge: .top).combined(with: .opacity))
+                }
                 Spacer(minLength: 0)
-                if showsChrome { bottomBar.transition(.move(edge: .bottom).combined(with: .opacity)) }
+                if showsChrome && !controller.markup.isPlacingNote && !controller.markup.isDrawing { bottomBar.transition(.move(edge: .bottom).combined(with: .opacity)) }
             }
         }
         .task {
@@ -47,6 +59,7 @@ struct PDFReaderView: View {
             }
             controller.twoPagesInLandscape = settings.twoPagesInLandscape
             controller.swipesToTurn = settings.pdfSwipeToTurn
+            controller.markup.attach(to: controller.pdfView, book: book)
             controller.load(url: book.fileURL, startingAt: book.pageIndex)
         }
         .onChange(of: settings.twoPagesInLandscape) { _, value in
@@ -55,6 +68,7 @@ struct PDFReaderView: View {
         .onChange(of: settings.pdfSwipeToTurn) { _, value in
             controller.swipesToTurn = value
         }
+        .onChange(of: settings.drawsWithFinger) { controller.markup.applyDrawingPolicy() }
         .onChange(of: controller.pageIndex) { _, page in
             // Landing on the saved page, at open or when another device moved
             // it, isn't a change worth syncing back.
@@ -69,7 +83,12 @@ struct PDFReaderView: View {
             if !isScrubbing { scrubValue = Double(page) }
         }
         .onReceive(NotificationCenter.default.publisher(for: PositionSync.didApplyRemotePosition)) { note in
-            if note.object as? UUID == book.id { controller.go(toPage: book.pageIndex) }
+            guard note.object as? UUID == book.id else { return }
+            let page = book.pageIndex
+            controller.markup.afterMarkup {
+                // Pages turned while writing are newer than the synced one.
+                if book.pageIndex == page { controller.go(toPage: page) }
+            }
         }
         .sheet(isPresented: $showsBookmarks) {
             BookmarkListView(book: book) { bookmark in
@@ -81,7 +100,26 @@ struct PDFReaderView: View {
                 controller.go(toPage: page)
             }
         }
+        .sheet(isPresented: $showsMarks) {
+            MarkListView(book: book,
+                         onSelect: { controller.go(toPage: $0.pageIndex) },
+                         onChange: { controller.markup.marksDidChange() })
+        }
+        .sheet(item: Bindable(controller.markup).editingNote,
+               onDismiss: { controller.markup.noteEditorClosed() }) { note in
+            NoteEditorView(note: note)
+        }
         .preferredColorScheme(settings.theme.isDark ? .dark : nil)
+    }
+
+    private var markupBar: some View {
+        MarkupBar(canUndo: controller.markup.canUndo,
+                  canRedo: controller.markup.canRedo,
+                  onUndo: { controller.markup.undoStroke() },
+                  onRedo: { controller.markup.redoStroke() },
+                  onTurn: { controller.step(forward: $0) },
+                  onAddNote: { controller.markup.beginPlacingNote() },
+                  onDone: { controller.markup.endDrawing() })
     }
 
     private var topBar: some View {
@@ -94,6 +132,10 @@ struct PDFReaderView: View {
             }
             .frame(maxWidth: .infinity)
 
+            Button { controller.markup.beginDrawing() } label: {
+                Label("Write on Page", systemImage: "pencil.tip.crop.circle").labelStyle(.iconOnly)
+            }
+            .disabled(!controller.isLoaded)
             Button(action: toggleBookmark) {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
             }
@@ -102,6 +144,11 @@ struct PDFReaderView: View {
                     Button { showsOutline = true } label: { Label("Contents", systemImage: "list.bullet") }
                 }
                 Button { showsBookmarks = true } label: { Label("Bookmarks", systemImage: "bookmark") }
+                Button { showsMarks = true } label: { Label("Notes", systemImage: "note.text") }
+                Button { controller.markup.beginPlacingNote() } label: {
+                    Label("Add Note", systemImage: "note.text.badge.plus")
+                }
+                .disabled(!controller.isLoaded)
                 Divider()
                 Picker("Page Turning", selection: $settings.pdfSwipeToTurn) {
                     Label("Scroll", systemImage: "arrow.up.and.down").tag(false)
@@ -183,6 +230,8 @@ final class PDFReaderController {
     var twoPagesInLandscape = true { didSet { applyDisplayMode() } }
 
     @ObservationIgnored let pdfView = ReaderPDFView()
+    /// Handwriting and notes on the pages.
+    @ObservationIgnored let markup = PDFMarkup()
     @ObservationIgnored private var observer: NSObjectProtocol?
     /// The page to open at. PDFView ignores `go(to:)` until it has a size, and
     /// meanwhile reports page 0, which would overwrite the saved position.
@@ -202,6 +251,9 @@ final class PDFReaderController {
         pdfView.onLayout = { [weak self] in self?.viewDidLayout() }
         pdfView.onSwipe = { [weak self] forward in self?.turnPage(forward: forward) }
         pdfView.onTap = { [weak self] point in self?.handleTap(at: point) }
+        markup.onSwipe = { [weak self] forward in
+            if self?.swipesToTurn == true { self?.step(forward: forward) }
+        }
 
         observer = NotificationCenter.default.addObserver(
             forName: .PDFViewPageChanged, object: pdfView, queue: .main
@@ -253,6 +305,7 @@ final class PDFReaderController {
     /// In swipe mode the outer thirds turn pages, as in the EPUB reader; the
     /// middle, and any tap while scrolling, shows or hides the bars.
     private func handleTap(at point: CGPoint) {
+        if markup.openNote(at: point) { return }
         let width = pdfView.bounds.width
         if swipesToTurn, width > 0 {
             if point.x < width / 3 { turnPage(forward: false); return }
@@ -275,6 +328,11 @@ final class PDFReaderController {
         transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         pdfView.layer.add(transition, forKey: "pageTurn")
 
+        if forward { pdfView.goToNextPage(nil) } else { pdfView.goToPreviousPage(nil) }
+    }
+
+    /// Moves a page or spread at any zoom and in either mode; used by the markup bar.
+    func step(forward: Bool) {
         if forward { pdfView.goToNextPage(nil) } else { pdfView.goToPreviousPage(nil) }
     }
 
@@ -356,6 +414,13 @@ final class ReaderPDFView: PDFView {
     private let gestureDelegate = SimultaneousGestures()
     private let tap = UITapGestureRecognizer()
     private var waitsForDoubleTaps = false
+    private var readerGestures: [UIGestureRecognizer] = []
+
+    /// The markup tool palette is shown for this view.
+    override var canBecomeFirstResponder: Bool { true }
+    /// The ink's undo history, for the palette's own undo buttons.
+    var markupUndoManager: UndoManager?
+    override var undoManager: UndoManager? { markupUndoManager ?? super.undoManager }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -365,10 +430,27 @@ final class ReaderPDFView: PDFView {
             // Work alongside PDFKit's own gestures (selection, links, zoom).
             swipe.delegate = gestureDelegate
             addGestureRecognizer(swipe)
+            readerGestures.append(swipe)
         }
         tap.addTarget(self, action: #selector(tapped(_:)))
         tap.delegate = gestureDelegate
         addGestureRecognizer(tap)
+        readerGestures.append(tap)
+    }
+
+    /// Hands touches to the page overlays for drawing. A finger that draws can't
+    /// also scroll, so scrolling then takes two.
+    func setMarkupMode(_ enabled: Bool, drawsWithFinger: Bool) {
+        isInMarkupMode = enabled
+        readerGestures.forEach { $0.isEnabled = !enabled }
+        Self.scrollView(in: self)?.panGestureRecognizer.minimumNumberOfTouches = enabled && drawsWithFinger ? 2 : 1
+    }
+
+    private static func scrollView(in view: UIView) -> UIScrollView? {
+        for subview in view.subviews {
+            if let found = subview as? UIScrollView ?? scrollView(in: subview) { return found }
+        }
+        return nil
     }
 
     required init?(coder: NSCoder) {
