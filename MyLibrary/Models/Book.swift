@@ -54,6 +54,9 @@ final class Book {
 
     @Attribute(.externalStorage) var coverData: Data?
 
+    /// Encoded reading goals; use `goals` to read them and `GoalStore` to change them.
+    var goalsData: Data?
+
     @Relationship(deleteRule: .cascade, inverse: \Bookmark.book)
     var bookmarks: [Bookmark] = []
 

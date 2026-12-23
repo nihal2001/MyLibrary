@@ -15,12 +15,12 @@ function check(ok, label, detail) {
   else { console.log('  FAIL ' + label + (detail !== undefined ? '  ' + JSON.stringify(detail) : '')); failures++; }
 }
 
-function boot(bodyHTML, { focus = true, mode = 'paged', lang = 'en', curl = false } = {}) {
+function boot(bodyHTML, { focus = true, mode = 'paged', lang = 'en', curl = false, doc, anchors = [] } = {}) {
   const dom = new JSDOM(`<!DOCTYPE html><html lang="${lang}"><head></head><body>${bodyHTML}</body></html>`,
                         { runScripts: 'outside-only', pretendToBeVisual: true });
   const messages = [];
   dom.window.webkit = { messageHandlers: { reader: { postMessage: m => messages.push(m) } } };
-  dom.window.__mlConfig = { css: 'body { color: red; }', mode, focus, curl, anchors: [] };
+  dom.window.__mlConfig = { css: 'body { color: red; }', mode, focus, curl, doc, anchors };
   dom.window.eval(script);
   return { dom, win: dom.window, doc: dom.window.document, S: dom.window.__ml, messages };
 }
@@ -86,6 +86,19 @@ const backEdge = messages.filter(m => m.type === 'edge');
 check(backEdge.length === 1 && backEdge[0].direction === 'previous', 'before the start posts an edge', backEdge);
 
 console.log('\n== toggling at runtime ==');
+// Goals credit chapters only for what was read, so reports say what moved the page.
+({ doc, S, messages } = boot('<p>One. Two. Three.</p>', { doc: 7 }));
+messages.length = 0;
+S.goToFraction(0);
+S.setFocusMode(true);
+check(messages.length === 2 && messages.every(m => m.read === false), 'jumps and relayouts are not reading');
+messages.length = 0;
+S.next();
+check(messages.length === 1 && messages[0].read === true, 'moving on is reading');
+S.goToFraction(0);
+check(messages[1].read === false, 'and only while it happens');
+check(messages.every(m => m.doc === 7), 'reports name their document');
+
 ({ doc, S, messages } = boot('<p>One. Two. Three.</p>', { focus: false }));
 check(S.focus.enabled === false, 'starts off when configured off');
 check(doc.querySelectorAll('.ml-s').length === 0, 'no wrapping until needed');
@@ -184,5 +197,53 @@ for (const key of ['page', 'pageCount', 'fraction', 'focus', 'sentence', 'senten
 check(ready.focus === true && ready.sentenceCount === 2, 'focus fields carry real values',
       { focus: ready.focus, count: ready.sentenceCount });
 
-console.log(failures === 0 ? '\nALL CHECKS PASSED' : '\n' + failures + ' CHECK(S) FAILED');
-process.exit(failures === 0 ? 0 : 1);
+console.log('\n== what moved the page ==');
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+(async () => {
+  // A chapter with pictures is shorter until they load, and starts at its first page.
+  let win;
+  ({ S, win, messages } = boot('<p>One. Two.</p>', { focus: false }));
+  check(messages[0].settled === false, 'a new document has not settled');
+  S.arrive(1, null);
+  check(messages[1].settled === false, 'nor before it has loaded');
+  messages.length = 0;
+  await wait(50);
+  check(messages.some(m => m.settled && m.relayout && !m.read), 'loading settles it, as a relayout', messages);
+  messages.length = 0;
+  S.goToFraction(0);
+  check(messages[0].settled && !messages[0].relayout, 'a jump is not a relayout');
+
+  ({ S, win, messages } = boot('<p>One. Two.</p>', { focus: false }));
+  await wait(50);
+  check(messages.length > 1 && messages.every(m => !m.settled), 'loaded, but not yet where it was asked to open');
+  messages.length = 0;
+  S.arrive(0.5, 'missing');
+  check(messages.length === 1 && messages[0].settled, 'arrives even when the anchor is missing');
+
+  // Scrolls are reported late, so what caused them is remembered.
+  ({ S, win, messages } = boot('<p id="a">One.</p><p id="b">Two.</p>',
+                               { focus: false, mode: 'scrolling', anchors: [{ toc: 3, id: 'a' }, { toc: 4, id: 'b' }] }));
+  win.scrollTo = () => {};
+  await wait(50);
+  const scrolled = async () => {
+    messages.length = 0;
+    win.dispatchEvent(new win.Event('scroll'));
+    await wait(160);
+    return messages[messages.length - 1];
+  };
+  S.goToFraction(0);
+  check((await scrolled()).read === false, 'a scroll after a jump is not reading');
+  S.scrolledTo(40);
+  check((await scrolled()).read === true, 'one made over the drawing canvas is');
+  S.goToFraction(0);
+  win.document.dispatchEvent(new win.Event('wheel'));
+  check((await scrolled()).read === true, 'so is one by trackpad');
+  win.dispatchEvent(new win.Event('resize'));
+  const resized = await scrolled();
+  check(resized.read === false && resized.relayout === true, 'one after a resize is a relayout');
+  S.goToFragment('b');
+  check((await scrolled()).tocStart === 4, 'a section gone to counts as the one starting here');
+
+  console.log(failures === 0 ? '\nALL CHECKS PASSED' : '\n' + failures + ' CHECK(S) FAILED');
+  process.exit(failures === 0 ? 0 : 1);
+})();

@@ -18,8 +18,9 @@ final class PositionSync {
     static let didApplyRemotePosition = Notification.Name("PositionSyncDidApplyRemotePosition")
 
     private static let keyPrefix = "pos."
-    /// iCloud allows 1024 keys; the least recently read books make room.
-    private static let maxEntries = 900
+    /// iCloud allows 1024 keys, shared with `GoalStore`; the least recently read
+    /// books make room.
+    private static let maxEntries = 760
 
     private let store = NSUbiquitousKeyValueStore.default
     private var context: ModelContext?
@@ -69,6 +70,7 @@ final class PositionSync {
             }
         }
         prune()
+        GoalStore.merge(books)
     }
 
     private func apply(_ entry: Entry, to book: Book) {

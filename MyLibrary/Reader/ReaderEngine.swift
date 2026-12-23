@@ -115,7 +115,31 @@ enum ReaderEngine {
         for (var i = 0; i < S.anchorPages.length; i++) {
           if (S.anchorPages[i].at <= here) { found = S.anchorPages[i].toc; }
         }
-        return found;
+        return Math.max(found, targetTOC());
+      }
+
+      /// The contents entry just gone to, or -1. A short last section can't be
+      /// scrolled up to where its position alone would show it is being read.
+      function targetTOC() {
+        if (S.mode !== "scrolling" || !S.targetFragment) { return -1; }
+        var anchors = config.anchors || [];
+        for (var i = 0; i < anchors.length; i++) {
+          if (anchors[i].id === S.targetFragment) { return anchors[i].toc; }
+        }
+        return -1;
+      }
+
+      /// The first contents entry that starts on the part now showing, or -1.
+      function firstTOCStart() {
+        var target = targetTOC();
+        if (target >= 0) { return target; }
+        for (var i = 0; i < S.anchorPages.length; i++) {
+          var at = S.anchorPages[i].at;
+          if (S.mode === "scrolling"
+            ? at >= window.scrollY - 2 && at <= window.scrollY + window.innerHeight * 0.3
+            : at === S.page) { return S.anchorPages[i].toc; }
+        }
+        return -1;
       }
 
       function measure() {
@@ -423,6 +447,7 @@ enum ReaderEngine {
           document.documentElement.classList.add("ml-focus-mode");
           if (S.focus.index >= 0) { S.focusSentence(S.focus.index, true); }
           else { S.syncFocusToPage(false); }
+          scrolledBy = "jump";
         } else {
           document.documentElement.classList.remove("ml-focus-mode");
         }
@@ -473,13 +498,34 @@ enum ReaderEngine {
         return S.pageCount > 1 ? S.page / (S.pageCount - 1) : 0;
       };
 
+      // Whether the reader is turning pages, as opposed to a jump or a relayout
+      // moving them; only then has what came before been read. Scrolls are heard
+      // of late, so what caused the last one is kept: "read", "jump" or "relayout".
+      var turning = false, relaying = false, scrolledBy = "jump";
+      // Until everything has loaded and the page asked for is showing, a chapter
+      // with pictures looks shorter than it is.
+      var loaded = document.readyState === "complete", arrived = false;
+      function byReader(move) {
+        return function (argument) {
+          var outer = turning;
+          turning = true;
+          scrolledBy = "read";
+          try { return move(argument); } finally { turning = outer; }
+        };
+      }
+
       function report(type) {
         post({
           type: type || "position",
+          doc: config.doc,
+          read: turning,
+          relayout: relaying,
+          settled: loaded && arrived,
           page: S.page,
           pageCount: S.pageCount,
           fraction: S.fraction(),
           toc: currentTOC(),
+          tocStart: firstTOCStart(),
           spread: isSpread(),
           atStart: S.mode === "scrolling" ? window.scrollY <= 1 : S.page <= 0,
           atEnd: S.mode === "scrolling"
@@ -516,6 +562,7 @@ enum ReaderEngine {
         S.targetFragment = null;
         S.targetMark = null;
         if (S.mode === "scrolling") {
+          scrolledBy = "jump";
           window.scrollTo(0, f * scrollExtent());
         } else {
           S.goToPage(f * (S.pageCount - 1), true);
@@ -532,6 +579,7 @@ enum ReaderEngine {
         S.targetFragment = fragment;
         S.targetMark = null;
         if (S.mode === "scrolling") {
+          scrolledBy = "jump";
           window.scrollTo(0, target.getBoundingClientRect().top + window.scrollY);
         } else {
           document.body.style.transform = "translateX(0px)";
@@ -543,7 +591,14 @@ enum ReaderEngine {
         return true;
       };
 
-      S.next = function () {
+      /// Goes to where a document that just loaded was asked to open.
+      S.arrive = function (fraction, fragment) {
+        arrived = true;
+        if (!(fragment && S.goToFragment(fragment, true))) { S.goToFraction(fraction, true); }
+        report();
+      };
+
+      S.next = byReader(function () {
         S.targetFraction = null;
         S.targetFragment = null;
         S.targetMark = null;
@@ -562,9 +617,9 @@ enum ReaderEngine {
             post({ type: "edge", direction: "next" });
           }
         }
-      };
+      });
 
-      S.previous = function () {
+      S.previous = byReader(function () {
         S.targetFraction = null;
         S.targetFragment = null;
         S.targetMark = null;
@@ -578,7 +633,7 @@ enum ReaderEngine {
         } else {
           post({ type: "edge", direction: "previous" });
         }
-      };
+      });
 
       /// Text for a bookmark preview: the focused sentence when there is one,
       /// otherwise whatever sits near the top of the page.
@@ -945,9 +1000,15 @@ enum ReaderEngine {
         S.targetMark = null;
       }
 
+      /// The reader scrolls, by touch or from over the drawing canvas.
+      S.willScroll = function () {
+        releaseTarget();
+        scrolledBy = "read";
+      };
+
       /// Where a scroll made over the drawing canvas came to rest.
       S.scrolledTo = function (y) {
-        releaseTarget();
+        S.willScroll();
         window.scrollTo(0, y);
       };
 
@@ -959,6 +1020,7 @@ enum ReaderEngine {
           S.targetMark = id;
           if (S.mode === "scrolling") {
             var top = marks.list[i].element.getBoundingClientRect().top + window.scrollY;
+            scrolledBy = "jump";
             window.scrollTo(0, Math.max(0, top - window.innerHeight * 0.3));
           } else {
             S.goToPage(marks.list[i].page, true);
@@ -972,14 +1034,14 @@ enum ReaderEngine {
 
       /// Turns a whole page even in Sentence Focus, which otherwise steps by
       /// sentence; used by the markup bar.
-      S.turnPage = function (forward) {
+      S.turnPage = byReader(function (forward) {
         var focused = S.focus.enabled;
         S.focus.enabled = false;
         if (forward) { S.next(); } else { S.previous(); }
         S.focus.enabled = focused;
         focusHere();
         if (focused) { report(); }
-      };
+      });
 
       // --- Input -------------------------------------------------------------
       function hasSelection() {
@@ -1044,11 +1106,17 @@ enum ReaderEngine {
       }
 
       if (S.mode === "scrolling") {
-        document.addEventListener("touchmove", releaseTarget, { passive: true });
+        document.addEventListener("touchmove", S.willScroll, { passive: true });
+        document.addEventListener("wheel", S.willScroll, { passive: true });
         var scrollTimer = null;
         window.addEventListener("scroll", function () {
           if (scrollTimer) { clearTimeout(scrollTimer); }
-          scrollTimer = setTimeout(function () { report(); }, 120);
+          scrollTimer = setTimeout(function () {
+            if (scrolledBy === "read") { byReader(report)(); return; }
+            relaying = scrolledBy === "relayout";
+            report();
+            relaying = false;
+          }, 120);
         }, { passive: true });
       }
 
@@ -1085,6 +1153,11 @@ enum ReaderEngine {
       // Re-measure on rotation, split-view resize, and late-loading images.
       var resizeTimer = null;
       function relayout() {
+        relaying = true;
+        try { layOutAgain(); } finally { relaying = false; }
+        scrolledBy = "relayout";
+      }
+      function layOutAgain() {
         if (S.focus.enabled && S.focus.index >= 0) {
           // While focused, the lit sentence is the anchor worth keeping, not the
           // page fraction, unless the page itself was what was asked for.
@@ -1110,10 +1183,13 @@ enum ReaderEngine {
         report();
       }
       window.addEventListener("resize", function () {
+        scrolledBy = "relayout";
         if (resizeTimer) { clearTimeout(resizeTimer); }
         resizeTimer = setTimeout(relayout, 120);
       });
-      window.addEventListener("load", function () { setTimeout(relayout, 0); });
+      window.addEventListener("load", function () {
+        setTimeout(function () { loaded = true; relayout(); }, 0);
+      });
       if (document.fonts && document.fonts.ready) {
         document.fonts.ready.then(function () { setTimeout(relayout, 0); });
       }

@@ -14,6 +14,7 @@ struct PDFReaderView: View {
     @State private var showsBookmarks = false
     @State private var showsOutline = false
     @State private var showsMarks = false
+    @State private var showsGoals = false
     @State private var scrubValue: Double = 0
     @State private var isScrubbing = false
 
@@ -82,6 +83,15 @@ struct PDFReaderView: View {
             if moved { PositionSync.shared.recordLocalChange(book) }
             if !isScrubbing { scrubValue = Double(page) }
         }
+        .task(id: ReadingMoment(page: controller.pageIndex, shown: controller.shownPages,
+                                isReading: controller.isLoaded && !showsGoals)) {
+            guard controller.isLoaded, !showsGoals else { return }
+            // Pages that only flash past while scrolling haven't been read.
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled, let read = controller.settle() else { return }
+            GoalStore.didRead(pages: (read.pages.lowerBound + 1)...(read.pages.upperBound + 1), in: book, again: read.again)
+            GoalStore.didRead(chapters: read.chapters, in: book, again: read.again)
+        }
         .onReceive(NotificationCenter.default.publisher(for: PositionSync.didApplyRemotePosition)) { note in
             guard note.object as? UUID == book.id else { return }
             let page = book.pageIndex
@@ -104,6 +114,16 @@ struct PDFReaderView: View {
             MarkListView(book: book,
                          onSelect: { controller.go(toPage: $0.pageIndex) },
                          onChange: { controller.markup.marksDidChange() })
+        }
+        .sheet(isPresented: $showsGoals) {
+            GoalListView(book: book,
+                         currentChapterID: controller.currentChapterID,
+                         currentPage: controller.pageIndex + 1) { place in
+                switch place {
+                case .chapter(let id): controller.go(toChapter: id)
+                case .page(let page): controller.go(toPage: page - 1)
+                }
+            }
         }
         .sheet(item: Bindable(controller.markup).editingNote,
                onDismiss: { controller.markup.noteEditorClosed() }) { note in
@@ -145,6 +165,7 @@ struct PDFReaderView: View {
                 }
                 Button { showsBookmarks = true } label: { Label("Bookmarks", systemImage: "bookmark") }
                 Button { showsMarks = true } label: { Label("Notes", systemImage: "note.text") }
+                Button { showsGoals = true } label: { Label("Goals", systemImage: "checklist") }
                 Button { controller.markup.beginPlacingNote() } label: {
                     Label("Add Note", systemImage: "note.text.badge.plus")
                 }
@@ -208,11 +229,44 @@ struct PDFReaderView: View {
     }
 }
 
+/// The page being read; also changes when goals close, as the page may now count toward one.
+private struct ReadingMoment: Equatable {
+    var page: Int
+    var shown: ClosedRange<Int>?
+    var isReading: Bool
+}
+
 struct PDFOutlineEntry: Identifiable, Hashable {
     let id = UUID()
     var title: String
     var page: Int
     var level: Int
+    /// Whether it starts at the top of its page rather than partway down.
+    var startsPage = true
+
+    static func entries(in document: PDFDocument) -> [PDFOutlineEntry] {
+        guard let root = document.outlineRoot else { return [] }
+        var entries: [PDFOutlineEntry] = []
+
+        func walk(_ node: PDFOutline, level: Int) {
+            for index in 0..<node.numberOfChildren {
+                guard let child = node.child(at: index) else { continue }
+                if let destination = child.destination,
+                   let page = destination.page,
+                   let title = child.label?.nilIfBlank {
+                    // An unspecified point is a huge number, which reads as the top.
+                    let bounds = page.bounds(for: .cropBox)
+                    entries.append(PDFOutlineEntry(title: title,
+                                                   page: document.index(for: page),
+                                                   level: level,
+                                                   startsPage: destination.point.y >= bounds.minY + bounds.height * 0.75))
+                }
+                walk(child, level: level + 1)
+            }
+        }
+        walk(root, level: 0)
+        return entries
+    }
 }
 
 /// Owns the `PDFView` and mirrors its state into SwiftUI.
@@ -224,6 +278,20 @@ final class PDFReaderController {
     private(set) var isLoaded = false
     private(set) var loadError: String?
     private(set) var outline: [PDFOutlineEntry] = []
+    /// The same contents, as reading goals refer to them.
+    @ObservationIgnored private(set) var chapters = ChapterOutline([ChapterOutline.Entry]())
+    @ObservationIgnored private var chapterTracker: ChapterTracker?
+    @ObservationIgnored private var pageTracker = PageTracker()
+    /// The page showing was gone to directly, not turned to.
+    @ObservationIgnored private var hasJumped = false
+    /// What was last read, and the pages that were showing then.
+    @ObservationIgnored private var settled: (shown: ClosedRange<Int>, pages: ClosedRange<Int>, chapters: [String])?
+    /// The pages mostly in view. Short ones at the end of a scroll never get to be
+    /// the current page. Lags a moment behind while scrolling.
+    private(set) var shownPages: ClosedRange<Int>?
+    @ObservationIgnored private var scrollObservation: NSKeyValueObservation?
+    @ObservationIgnored private weak var observedScrollView: UIScrollView?
+    @ObservationIgnored private var isCheckingPages = false
 
     /// One page (or spread) at a time, turned sideways, instead of a scroll.
     var swipesToTurn = false { didSet { applyDisplayMode() } }
@@ -274,7 +342,9 @@ final class PDFReaderController {
         }
         pdfView.document = document
         pageCount = document.pageCount
-        outline = Self.flattenOutline(document)
+        outline = PDFOutlineEntry.entries(in: document)
+        chapters = ChapterOutline(outline)
+        chapterTracker = ChapterTracker(outline: chapters)
         isLoaded = true
         pendingPage = page
         applyPendingPage()
@@ -287,6 +357,28 @@ final class PDFReaderController {
             applyDisplayMode()
         }
         applyPendingPage()
+        followScrolling()
+    }
+
+    /// PDFKit can replace its scroll view when the display mode changes.
+    private func followScrolling() {
+        checkShownPages()
+        guard let scrollView = pdfView.scrollView, scrollView !== observedScrollView else { return }
+        observedScrollView = scrollView
+        scrollObservation = scrollView.observe(\.contentOffset) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.checkShownPages() }
+        }
+    }
+
+    private func checkShownPages() {
+        guard isLoaded, !isCheckingPages else { return }
+        isCheckingPages = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            isCheckingPages = false
+            let pages = pagesOnScreen
+            if pages != shownPages { shownPages = pages }
+        }
     }
 
     private func applyPendingPage() {
@@ -298,6 +390,7 @@ final class PDFReaderController {
     func go(toPage index: Int) {
         guard let document = pdfView.document,
               let page = document.page(at: min(max(0, index), max(0, document.pageCount - 1))) else { return }
+        if document.index(for: page) != pageIndex { hasJumped = true }
         pdfView.go(to: page)
         syncPageIndex()
     }
@@ -347,6 +440,51 @@ final class PDFReaderController {
         outline.last { $0.page <= index }?.title
     }
 
+    /// Called once a page has stayed on screen long enough to be read. Returns the
+    /// pages, counted from 0, and the chapters that finishes, and whether they were
+    /// returned before: closing goals settles the same page again.
+    func settle() -> (pages: ClosedRange<Int>, chapters: [String], again: Bool)? {
+        guard isLoaded, pendingPage == nil, let shown = pagesOnScreen else { return nil }
+        if let settled, settled.shown == shown {
+            hasJumped = false
+            return (settled.pages, settled.chapters, true)
+        }
+        let step = pageTracker.settle(on: shown, jumped: hasJumped)
+        hasJumped = false
+        let cursor = chapters.cursor(onPage: shown.lowerBound)
+        let start = chapters.firstEntry(startingOnPage: shown.lowerBound)
+        if step.jumped { chapterTracker?.land(on: cursor, starting: start) }
+        let end = shown.upperBound >= pageCount - 1 ? chapters.entries.count : chapters.cursor(afterPage: shown.upperBound)
+        // Arriving at a chapter's last page from elsewhere isn't reading it.
+        let finished = step.jumped ? [] : chapterTracker?.advance(from: cursor, starting: start, to: end) ?? []
+        settled = (shown, step.pages, finished)
+        return (step.pages, finished, false)
+    }
+
+    /// The contents entry the reader is in, as reading goals refer to it.
+    var currentChapterID: String? {
+        let cursor = chapters.cursor(onPage: pageIndex)
+        return chapters.entries.indices.contains(cursor) ? chapters.entries[cursor].id : nil
+    }
+
+    func go(toChapter id: String) {
+        if let index = chapters.index(of: id), let page = chapters.entries[index].page { go(toPage: page) }
+    }
+
+    /// The pages mostly in view: one, or both halves of a spread.
+    private var pagesOnScreen: ClosedRange<Int>? {
+        guard let document = pdfView.document else { return nil }
+        let view = pdfView.bounds
+        let indexes = pdfView.visiblePages.filter { page in
+            let frame = pdfView.convert(page.bounds(for: pdfView.displayBox), from: page)
+            let shown = frame.intersection(view)
+            guard !shown.isNull else { return false }
+            return shown.height >= min(frame.height, view.height) * 0.75 && shown.width >= min(frame.width, view.width / 2) * 0.75
+        }.map { document.index(for: $0) }
+        guard let first = indexes.min(), let last = indexes.max() else { return pageIndex...pageIndex }
+        return first...last
+    }
+
     private func syncPageIndex() {
         guard pendingPage == nil, let document = pdfView.document, let current = pdfView.currentPage else { return }
         let index = document.index(for: current)
@@ -378,27 +516,6 @@ final class PDFReaderController {
     private func refitScale() {
         pdfView.autoScales = false
         pdfView.autoScales = true
-    }
-
-    private static func flattenOutline(_ document: PDFDocument) -> [PDFOutlineEntry] {
-        guard let root = document.outlineRoot else { return [] }
-        var entries: [PDFOutlineEntry] = []
-
-        func walk(_ node: PDFOutline, level: Int) {
-            for index in 0..<node.numberOfChildren {
-                guard let child = node.child(at: index) else { continue }
-                if let destination = child.destination,
-                   let page = destination.page,
-                   let title = child.label?.nilIfBlank {
-                    entries.append(PDFOutlineEntry(title: title,
-                                                   page: document.index(for: page),
-                                                   level: level))
-                }
-                walk(child, level: level + 1)
-            }
-        }
-        walk(root, level: 0)
-        return entries
     }
 }
 
@@ -445,6 +562,8 @@ final class ReaderPDFView: PDFView {
         readerGestures.forEach { $0.isEnabled = !enabled }
         Self.scrollView(in: self)?.panGestureRecognizer.minimumNumberOfTouches = enabled && drawsWithFinger ? 2 : 1
     }
+
+    var scrollView: UIScrollView? { Self.scrollView(in: self) }
 
     private static func scrollView(in view: UIView) -> UIScrollView? {
         for subview in view.subviews {
